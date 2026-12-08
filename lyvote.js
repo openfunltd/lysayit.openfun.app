@@ -305,7 +305,7 @@
         names = ref$[i$];
         for (j$ = 0, len1$ = names.length; j$ < len1$; ++j$) {
           name = names[j$];
-          if (name == '') { continue; }
+          if (name == '' || !this.hName[name]) { continue; }
           this.hName[name].vote = i + 1;
         }
       }

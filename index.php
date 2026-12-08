@@ -1,30 +1,123 @@
 <?php
 
-$domain = 'ly.govapi.tw';
-if (file_exists(__DIR__ . '/config.php')) {
-    include(__DIR__ . '/config.php');
-    if (getenv('API_URL')) {
-        $domain = getenv('API_URL');
+// 資料來源：立法院 API v2（https://v2.ly.govapi.tw）
+// 設定檔（config.php 優先，沒有的話讀 /srv/config/lysayit.openfun.app.php）可設定環境變數
+// API_URL（API 主機，預設 v2.ly.govapi.tw）與 LYAPI_TOKEN（選用，避免訪客流量限制）
+$domain = 'v2.ly.govapi.tw';
+foreach ([__DIR__ . '/config.php', '/srv/config/lysayit.openfun.app.php'] as $config_file) {
+    if (file_exists($config_file)) {
+        include($config_file);
+        break;
     }
 }
+if (getenv('API_URL')) {
+    $domain = getenv('API_URL');
+}
+
+function lyapi_get($path, $params)
+{
+    global $domain;
+    $qs = [];
+    foreach ($params as $k => $v) {
+        foreach ((array)$v as $vv) {
+            $qs[] = rawurlencode($k) . '=' . rawurlencode($vv);
+        }
+    }
+    $url = sprintf("https://%s%s?%s", $domain, $path, implode('&', $qs));
+    $headers = "Accept: application/json\r\n";
+    if (getenv('LYAPI_TOKEN')) {
+        $headers .= 'Authorization: Bearer ' . getenv('LYAPI_TOKEN') . "\r\n";
+    }
+    $data = @file_get_contents($url, false, stream_context_create(['http' => ['header' => $headers, 'timeout' => 30, 'ignore_errors' => true]]));
+    return [$url, $data ? json_decode($data) : null];
+}
+
+// 分頁抓完全部
+function lyapi_all($path, $params, $key)
+{
+    $rows = [];
+    $params['limit'] = 1000;
+    for ($page = 1; ; $page ++) {
+        $params['page'] = $page;
+        list($url, $obj) = lyapi_get($path, $params);
+        if (!$obj or !isset($obj->{$key})) {
+            return [$url, $page == 1 ? null : $rows];
+        }
+        $rows = array_merge($rows, $obj->{$key});
+        if ($page >= ($obj->total_page ?? 1)) {
+            return [$url, $rows];
+        }
+    }
+}
+
 $doc_id = $_GET['doc_id'] ?? '1133001_00006';
-$url = sprintf("https://%s/gazette_agenda/%s/html?parse=1", $domain, $doc_id);
-$data = file_get_contents($url);
-$agenda_obj = json_decode($data);
-if (!$agenda_obj->blocks ?? false) {
+list($url, $speeches) = lyapi_all('/speeches', ['文件編號' => $doc_id, 'sort' => '順序<'], 'speeches');
+if (!$speeches) {
     echo "No data found";
     printf("<a href=\"%s\">API</a>", htmlspecialchars($url));
     exit;
 }
+
+// 會議基本資料：從「標題」區塊的內文取（第一行是會議名稱，下面有 時間／地點／主席）
+$agenda_obj = new StdClass;
+$agenda_obj->title = '';
+$agenda_obj->{'時間'} = '';
+$agenda_obj->{'地點'} = '';
+$agenda_obj->{'主席'} = '';
+$agenda_obj->date = $speeches[0]->日期 ?? '';
+foreach ($speeches as $s) {
+    if (($s->區塊種類 ?? '') !== '標題') {
+        continue;
+    }
+    // 院會的標題區塊第一行是「院會紀錄」，會議名稱在下一行
+    $lines = array_values(array_filter(array_map('trim', explode("\n", trim($s->內文))), function ($l) {
+        return $l !== '' and $l !== '院會紀錄';
+    }));
+    $agenda_obj->title = $lines[0] ?? '';
+    foreach ($lines as $line) {
+        foreach (['時間', '地點', '主席'] as $f) {
+            $chars = preg_split('//u', $f, -1, PREG_SPLIT_NO_EMPTY);
+            if (!$agenda_obj->{$f} and preg_match('#^' . $chars[0] . '[\s　]*' . $chars[1] . '[\s　：:]*(.+)$#u', trim($line), $m)) {
+                $agenda_obj->{$f} = trim($m[1]);
+            }
+        }
+    }
+    break;
+}
+if (!$agenda_obj->title) {
+    $agenda_obj->title = $speeches[0]->會議代碼 ?? $doc_id;
+}
+// 主席：用發言紀錄裡主席的姓名（「李委員昆澤」→「李昆澤」）
+$chair_name = null;
+foreach ($speeches as $s) {
+    if (($s->發言者身分 ?? '') === '主席' and $s->發言者) {
+        $chair_name = $s->發言者;
+        break;
+    }
+}
+
 $legislators = [];
 $voters = [];
-if (preg_match('#第(\d+)屆#', $agenda_obj->title, $matches)) {
-    $url = sprintf("https://%s/legislator?term=%d&limit=200", $domain, $matches[1]);
-    $legislator_obj = json_decode(file_get_contents($url));
-    foreach ($legislator_obj->legislators as $legislator) {
-        if ($legislator->leaveDate and strtotime($legislator->leaveDate) < strtotime($agenda_obj->date)) {
+$term = $speeches[0]->屆 ?? null;
+if (!$term and preg_match('#第(\d+)屆#', $agenda_obj->title, $matches)) {
+    $term = $matches[1];
+}
+if ($term) {
+    list(, $rows) = lyapi_all('/legislators', ['屆' => $term], 'legislators');
+    foreach ($rows ?? [] as $row) {
+        $leave = $row->離職日期 ?? null;
+        if ($leave and $agenda_obj->date and strtotime(str_replace('/', '-', $leave)) < strtotime($agenda_obj->date)) {
             continue;
         }
+        // 轉成舊版 API 的欄位名稱，下面版面沿用
+        $legislator = new StdClass;
+        $legislator->name = $row->委員姓名;
+        $legislator->party = $row->黨籍 ?? '';
+        $legislator->partyGroup = $row->黨團 ?? '';
+        $legislator->picUrl = $row->照片位址 ?? '';
+        $legislator->bioId = $row->歷屆立法委員編號 ?? '';
+        $legislator->sex = $row->性別 ?? '';
+        $legislator->areaName = $row->選區名稱 ?? '';
 
         $voter = new StdClass;
         $voter->name = $legislator->name;
@@ -36,42 +129,72 @@ if (preg_match('#第(\d+)屆#', $agenda_obj->title, $matches)) {
         $legislators[$legislator->name] = $legislator;
     }
 }
+// 表決的名字和委員名單寫法可能不同（空白、原住民名字的間隔號），比對時都去掉
+function name_key($name)
+{
+    return preg_replace('#[\s　‧．·]#u', '', $name);
+}
+$legislator_by_key = [];
+foreach ($legislators as $name => $legislator) {
+    $legislator_by_key[name_key($name)] = $name;
+}
+
+$votes = [];
+list(, $rows) = lyapi_all('/votes', ['公報文件代碼' => $doc_id], 'votes');
+foreach ($rows ?? [] as $vote) {
+    foreach (['贊成', '反對', '棄權'] as $f) {
+        $vote->{$f} = array_values(array_filter(array_map(function ($n) use ($legislator_by_key) {
+            return $legislator_by_key[name_key($n)] ?? null;
+        }, $vote->{$f} ?? [])));
+    }
+    $vote->{'表決議題'} = preg_replace('#[\s　]+#u', ' ', $vote->{'表決議題'} ?? '');
+    $votes[$vote->行號] = $vote;
+}
 
 $messages = [];
 $showed_speakers = [];
 $sections = [];
-$votes = [];
-foreach ($agenda_obj->votes as $vote) {
-    $votes[$vote->line_no] = $vote;
-}
-foreach ($agenda_obj->blocks as $idx => $blocks) {
-    $text = $blocks[0];
-    $lineno = $agenda_obj->block_lines[$idx];
+$current_section = null;
+$default_photo = 'https://bootdey.com/img/Content/avatar/avatar6.png';
+foreach ($speeches as $s) {
+    $kind = $s->區塊種類 ?? '發言';
+    $lineno = $s->段落行號 ?? $s->順序;
+    $content = $s->內文 ?? '';
 
-    if (strpos($text, '：') === false) {
-        $messages[] = [
-            'type' => 'info',
-            'content' => implode("\n", $blocks),
-            'class' => '',
-            'photo' => '',
+    $section = trim((string)($s->段落 ?? ''));
+    if ($section !== '' and $section !== $current_section) {
+        $current_section = $section;
+        $sections[] = ['title' => $section, 'description' => '', 'lineno' => 's' . $lineno];
+        $messages[] = ['type' => 'section', 'content' => $section, 'class' => '', 'photo' => '', 'lineno' => 's' . $lineno];
+    }
+
+    if ($kind === '宣讀表決' and isset($votes[$lineno])) {
+        $vote = $votes[$lineno];
+        $sections[] = [
+            'title' => '表決結果名單:' . $vote->{'表決議題'},
+            'description' => sprintf("出席人數：%d 贊成人數：%d 反對人數：%d",
+                $vote->{'表決結果'}->{'出席人數'},
+                $vote->{'表決結果'}->{'贊成人數'},
+                $vote->{'表決結果'}->{'反對人數'}),
             'lineno' => $lineno,
         ];
+        $messages[] = ['type' => 'vote', 'content' => $vote, 'lineno' => $lineno];
         continue;
     }
 
-    $default_photo = 'https://bootdey.com/img/Content/avatar/avatar6.png';
-    $content = implode("\n", $blocks);
-    list($speaker, $content) = explode('：', $content, 2);
+    $speaker = trim((string)($s->發言者原文 ?? ''));
+    if (!in_array($kind, ['發言', '主席程序']) or $speaker === '') {
+        $messages[] = ['type' => 'info', 'content' => $content, 'class' => '', 'photo' => '', 'lineno' => $lineno];
+        continue;
+    }
 
-    if ($speaker == '主席' or strpos($speaker, '委員') !== false) {
+    $role = $s->發言者身分 ?? '';
+    $name = $s->發言者 ?? '';
+    if ($role === '主席' or $role === '委員') {
         $class = "ks-self";
-        if ($speaker == '主席') {
-            $name = $agenda_obj->{'主席'};
-        } else {
-            $name = $speaker;
+        if ($role === '主席') {
+            $name = $name ?: $chair_name;
         }
-        $name = str_replace('委員', '', $name);
-        $name = str_replace('院長', '', $name);
         if (isset($legislators[$name])) {
             $photo = $legislators[$name]->picUrl;
             $bioId = $legislators[$name]->bioId;
@@ -82,54 +205,6 @@ foreach ($agenda_obj->blocks as $idx => $blocks) {
             $photo = $default_photo;
             $bioId = '';
         }
-    } elseif ($speaker == '表決結果名單') {
-        if (isset($votes[$lineno])) {
-            $vote = $votes[$lineno];
-            $sections[] = [
-                'title' => '表決結果名單:' . $vote->{'表決議題'},
-                'description' => sprintf("出席人數：%d 贊成人數：%d 反對人數：%d",
-                    $vote->{'表決結果'}->{'出席人數'},
-                    $vote->{'表決結果'}->{'贊成人數'},
-                    $vote->{'表決結果'}->{'反對人數'}),
-                'lineno' => $lineno,
-            ];
-            $messages[] = [
-                'type' => 'vote',
-                'content' => $vote,
-                'lineno' => $lineno,
-            ];
-            continue;
-        }
-        
-    } elseif ($speaker == '段落') {
-        if (strpos($content, '議事錄：') === 0) {
-            $sections[] = [
-                'title' => explode("\n", $content)[0],
-                'description' => '',
-                'lineno' => $lineno,
-            ];
-            $messages[] = [
-                'type' => 'info',
-                'content' => $content,
-                'class' => '',
-                'photo' => '',
-                'lineno' => $lineno,
-            ];
-        } else {
-            $sections[] = [
-                'title' => $content,
-                'description' => '',
-                'lineno' => $lineno,
-            ];
-            $messages[] = [
-                'type' => 'section',
-                'content' => $content,
-                'class' => '',
-                'photo' => '',
-                'lineno' => $lineno,
-            ];
-        }
-        continue;
     } else {
         $class = "ks-from";
         $photo = $default_photo;
@@ -144,6 +219,9 @@ foreach ($agenda_obj->blocks as $idx => $blocks) {
         'bioId' => $bioId,
         'lineno' => $lineno,
     ];
+}
+if (!$agenda_obj->{'主席'} and $chair_name) {
+    $agenda_obj->{'主席'} = $chair_name;
 }
 
 ?>
